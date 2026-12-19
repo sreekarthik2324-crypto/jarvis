@@ -83,7 +83,12 @@ android {
     }
     packaging {
         jniLibs {
-            excludes += "**/x86/*.so" // The speech AAR also contains 32-bit x86.
+            excludes += setOf(
+                "**/x86/*.so",
+                "**/armeabi/*.so",
+                "**/mips/*.so",
+                "**/mips64/*.so"
+            )
             useLegacyPackaging = true // compress native libraries: much smaller APK to sideload
         }
         resources {
