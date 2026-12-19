@@ -39,6 +39,7 @@ object ModelDownloader {
 
         val target = VoskModelFiles.dir(context)
         val tmp = File(context.cacheDir, "vosk-model.download")
+        tmp.parentFile?.mkdirs()
 
         try {
             OkHttpClient().newCall(
