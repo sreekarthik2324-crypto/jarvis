@@ -121,7 +121,7 @@ class CrashSafetyTest {
         val actualFiles = dir.walkTopDown()
             .filter { it.isFile }
             .map {
-        it.relativeTo(dir).path.replace(File.separatorChar, '/')
+            it.relativeTo(dir).path.replace(File.separatorChar, '/')
             }
             .toSet()
 
