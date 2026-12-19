@@ -1,9 +1,8 @@
 package com.jarvis.assistant.voice
 
 import android.Manifest
-import android.content.pm.PackageManager
-import androidx.core.content.ContextCompat
 import android.content.Context
+import android.content.pm.PackageManager
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
@@ -12,133 +11,587 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
+import androidx.core.content.ContextCompat
 import org.vosk.Model
-import java.io.File
+import org.vosk.Recognizer
+import java.util.ArrayDeque
 
-/** The "Hey Jarvis" keyword model: a 17 MB download, of which only ~5 MB of int8 files are kept. */
+/** Compatibility objects: wake-word and command recognition share one Vosk model. */
 object WakeModel {
-    const val URL = "https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01.tar.bz2"
-    const val ENCODER = "encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx"
-    const val DECODER = "decoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx"
-    const val JOINER = "joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx"
-    val KEEP_FILES = setOf(ENCODER, DECODER, JOINER, "tokens.txt")
-    /** BPE tokens from the model's bpe.model, with per-keyword boost (:) and threshold (#). Tuned: 18/18 hits, 0/60 false alarms. */
-    const val KEYWORDS = "▁HE Y ▁JA R VI S :2.0 #0.1 @HEY_JARVIS\n▁JA R VI S :2.0 #0.15 @JARVIS\n"
-    /** Listened for while Jarvis speaks: "stop" cuts it off even when the words are drowned by its own voice. */
-    const val STOP_KEYWORD = "▁ST O P :2.0 #0.15 @STOP"
-    fun dir(context: Context) = File(context.filesDir, "kws")
-    fun isInstalled(context: Context) = KEEP_FILES.all { File(dir(context), it).exists() }
+    const val URL = VoskModelFiles.URL
+    const val KEYWORDS = "jarvis"
+    const val STOP_KEYWORD = "stop"
+
+    val KEEP_FILES = setOf(
+        "am/final.mdl",
+        "conf/mfcc.conf",
+        "graph/Gr.fst",
+        "graph/HCLr.fst"
+    )
+
+    fun dir(context: Context) = VoskModelFiles.dir(context)
+    fun isInstalled(context: Context) = VoskModelFiles.isInstalled(context)
 }
 
-/** Offline English speech recognition for commands (Kroko streaming zipformer, ~70 MB). */
+/** Compatibility object for existing settings and download screens. */
 object SpeechModel {
-    const val URL = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06.tar.bz2"
-    val KEEP_FILES = setOf("encoder.onnx", "decoder.onnx", "joiner.onnx", "tokens.txt")
-    fun dir(context: Context) = File(context.filesDir, "asr")
-    fun isInstalled(context: Context) = KEEP_FILES.all { File(dir(context), it).exists() }
+    const val URL = VoskModelFiles.URL
+
+    val KEEP_FILES = WakeModel.KEEP_FILES
+
+    fun dir(context: Context) = VoskModelFiles.dir(context)
+    fun isInstalled(context: Context) = VoskModelFiles.isInstalled(context)
 }
 
 /**
- * Owns the microphone. Listens for the wake word, then transcribes the command from the same
- * audio stream, so nothing is lost between "Hey Jarvis" and what follows. Everything runs on
- * the phone. Callbacks are delivered on the main thread.
+ * Vosk-powered microphone manager.
+ *
+ * One shared model handles:
+ *  - Always-on wake phrase recognition.
+ *  - Offline command transcription.
+ *  - Speech interruption while Jarvis is talking.
+ *
+ * All recognition uses 16 kHz mono audio.
  */
-class VoiceInput(private val context: Context, private val onWake: () -> Unit) {
+class VoiceInput(
+    private val context: Context,
+    private val onWake: () -> Unit
+) {
+
+    companion object {
+        private const val TAG = "VoiceInput"
+
+        const val SAMPLE_RATE = 16000
+
+        const val END_OF_SPEECH_MS = 2000L
+        const val CONTINUATION_MS = 3500L
+        const val MAX_COMMAND_MS = 30000L
+
+        private const val BUFFER_MS = 100
+        private const val MAX_READ_ERRORS = 10
+        private const val MAX_BLOCKED_RESTARTS = 2
+        private const val SILENT_READS = 50
+        private const val ECHO_HOLD_MS = 1200L
+
+        private val CONTINUES = setOf(
+            "and", "then", "also", "plus", "but",
+            "after", "before", "so", "to", "for",
+            "with", "the", "a", "an", "of", "in",
+            "on", "into", "aur", "phir", "fir",
+            "uske", "baad", "ke"
+        )
+
+        val STOP_WORDS = setOf(
+            "stop", "wait", "cancel", "quiet",
+            "enough", "pause", "hold", "shush"
+        )
+
+        private val LEADING_YES =
+            Regex("^(?i)yes[,.!?]*\\s+")
+
+        fun words(text: String): List<String> =
+            text.lowercase()
+                .split(Regex("\\s+"))
+                .map { word ->
+                    word.filter { it.isLetter() || it == '\'' }
+                }
+                .filter { it.isNotEmpty() }
+
+        fun endsMidSentence(text: String): Boolean =
+            words(text).lastOrNull() in CONTINUES
+
+        fun silenceNeededMs(text: String): Long =
+            if (endsMidSentence(text)) CONTINUATION_MS
+            else END_OF_SPEECH_MS
+
+        fun soundsLikeStop(spoken: String): Boolean {
+            val ws = words(spoken)
+
+            return ws.withIndex().any { (i, word) ->
+                word.startsWith("st") &&
+                    word.length >= 3 &&
+                    word[2] in "aeiouy" ||
+                    word.startsWith("top") ||
+                    (
+                        i > 0 &&
+                            ws[i - 1].endsWith("s") &&
+                            word.startsWith("to") &&
+                            word.length <= 4
+                    )
+            }
+        }
+
+        private fun isEcho(
+            word: String,
+            spoken: Set<String>
+        ): Boolean {
+            return spoken.any {
+                it == word ||
+                    (word.length >= 4 && editDistance(word, it) <= 1) ||
+                    (word.length >= 3 &&
+                        it.length > word.length &&
+                        word in it)
+            }
+        }
+
+        fun isBargeIn(
+            heard: String,
+            spoken: Set<String>
+        ): Boolean {
+            val foreign = words(heard)
+                .filter { !isEcho(it, spoken) }
+
+            if (foreign.any { it in STOP_WORDS }) {
+                return true
+            }
+
+            return foreign.count { it.length >= 2 } >= 3
+        }
+
+        fun stripEcho(
+            text: String,
+            echo: Set<String>?
+        ): String {
+            if (echo == null) return text
+
+            val ws = text.trim()
+                .split(Regex("\\s+"))
+                .filter { it.isNotEmpty() }
+
+            var index = 0
+
+            while (
+                index < ws.size &&
+                words(ws[index]).firstOrNull()
+                    ?.let { isEcho(it, echo) } == true
+            ) {
+                index++
+            }
+
+            return ws.drop(index).joinToString(" ")
+        }
+
+        fun isStopCommand(text: String): Boolean {
+            val value = words(text).joinToString(" ")
+
+            return value in setOf(
+                "stop",
+                "stop it",
+                "stop that",
+                "stop talking",
+                "cancel",
+                "cancel that",
+                "never mind",
+                "nevermind",
+                "shut up",
+                "be quiet",
+                "quiet",
+                "enough",
+                "that's enough",
+                "thats enough",
+                "okay stop",
+                "ok stop",
+                "wait",
+                "hold on",
+                "no stop"
+            )
+        }
+
+        fun clean(
+            raw: String,
+            wakePhrase: String = ""
+        ): String {
+            val transcriptWords = raw.trim()
+                .split(Regex("\\s+"))
+                .filter { it.isNotEmpty() }
+
+            var cut = 0
+
+            if (wakePhrase.isNotBlank()) {
+                val phraseWords = words(wakePhrase)
+                val heardWords = transcriptWords.map {
+                    it.lowercase().filter(Char::isLetter)
+                }
+
+                cut = (minOf(phraseWords.size, heardWords.size) downTo 1)
+                    .firstOrNull {
+                        heardWords.take(it) == phraseWords.takeLast(it)
+                    } ?: 0
+            } else {
+                for (i in 0 until minOf(3, transcriptWords.size)) {
+                    val first = letters(transcriptWords[i])
+
+                    val combined =
+                        if (i + 1 < transcriptWords.size) {
+                            first + letters(transcriptWords[i + 1])
+                        } else ""
+
+                    when {
+                        first.length >= 4 &&
+                            editDistance(first, "jarvis") <= 1 -> {
+                            cut = i + 1
+                            break
+                        }
+
+                        combined.length >= 5 &&
+                            editDistance(combined, "jarvis") <= 1 -> {
+                            cut = i + 2
+                            break
+                        }
+                    }
+                }
+            }
+
+            val rest = transcriptWords
+                .drop(cut)
+                .joinToString(" ")
+                .trimStart(',', '.', '!', '?', ' ')
+
+            return LEADING_YES.replace(rest, "")
+                .trim()
+                .replaceFirstChar { it.uppercase() }
+        }
+
+        private fun letters(text: String) =
+            text.lowercase().filter(Char::isLetter)
+
+        fun editDistance(a: String, b: String): Int {
+            val distance = IntArray(b.length + 1) { it }
+
+            for (i in 1..a.length) {
+                var previous = distance[0]
+                distance[0] = i
+
+                for (j in 1..b.length) {
+                    val old = distance[j]
+
+                    distance[j] = minOf(
+                        distance[j] + 1,
+                        distance[j - 1] + 1,
+                        previous +
+                            if (a[i - 1] == b[j - 1]) 0 else 1
+                    )
+
+                    previous = old
+                }
+            }
+
+            return distance[b.length]
+        }
+
+        private fun rms(samples: FloatArray): Float {
+            if (samples.isEmpty()) return 0f
+
+            var sum = 0f
+
+            for (sample in samples) {
+                sum += sample * sample
+            }
+
+            return kotlin.math.sqrt(sum / samples.size)
+        }
+    }
 
     private val main = Handler(Looper.getMainLooper())
-    @Volatile private var spotter: KeywordSpotter? = null
-    @Volatile private var recognizer: OnlineRecognizer? = null
-    @Volatile private var running = false
-    /** Set by [release]; a model load still in progress must not bring the microphone back. */
-    @Volatile private var released = false
-    private var thread: Thread? = null
+    private val lock = Any()
 
-    /** Bumped by every start() and stop(), so a microphone thread that is still winding down can never run beside a new one. */
+    @Volatile private var model: Model? = null
+    @Volatile private var wakeRecognizer: Recognizer? = null
+    @Volatile private var wakeRecognizerPhrase = ""
+
+    @Volatile private var bargeRecognizer: Recognizer? = null
+
+    @Volatile private var running = false
+    @Volatile private var released = false
     @Volatile private var generation = 0
 
+    private var thread: Thread? = null
 
-    /** Called on the main thread when the microphone stopped working and is being reopened (problem is "failed" or "blocked"), or "ok" once it recovered. */
-    @Volatile var onMicProblem: ((problem: String, attempts: Int) -> Unit)? = null
+    @Volatile var onMicProblem:
+        ((problem: String, attempts: Int) -> Unit)? = null
 
-    /** While true, microphone audio is ignored (Jarvis is talking and mustn't hear itself). */
     @Volatile var muted = false
 
-    /** Microphone loudness right now, 0..1, for the island's sound bars. */
     @Volatile var level = 0f
         private set
 
     @Volatile var customWakePhrase = ""
-    private var capturedPhrase = ""
 
     @Volatile var wakeEnabled = true
 
-    /** Use the phone's echo cancellation so the user can talk over Jarvis. Applies when the microphone next opens. */
     @Volatile var echoCancellation = true
 
-    // While Jarvis speaks with the microphone open: the words it's saying, so its own echo isn't
-    // mistaken for the user. Set by [listenWhileSpeaking].
+    @Volatile var autoGain = true
+
+    private var adaptiveGain = 1f
+
+    val gain: Float
+        get() = if (autoGain) adaptiveGain else 1f
+
     @Volatile private var speakingWords: Set<String>? = null
     @Volatile private var speakingSaysName = false
     @Volatile private var speakingSaysStop = false
     @Volatile private var onBargeIn: ((stop: Boolean) -> Unit)? = null
-    private var echoStream: OnlineStream? = null // audio thread only
-    private var stopStream: OnlineStream? = null // audio thread only
-    private var echoFor: Set<String>? = null
-    private val sinceSpeaking = ArrayDeque<FloatArray>() // last few seconds while Jarvis speaks
-    /** For diagnostics: what was heard while Jarvis was speaking, phrase by phrase. */
-    val echoLog = mutableListOf<String>()
-    /** For diagnostics: what was last heard while Jarvis was speaking. */
+
     @Volatile var lastEchoHeard = ""
         private set
-    /** Jarvis's words to strip from the start of a command that began by talking over it. */
+
+    val echoLog = mutableListOf<String>()
+
     private var echoToStrip: Set<String>? = null
 
-    // Automatic gain: a normal or quiet voice is lifted to the level the models handle well. See [MicGain].
-    @Volatile var autoGain = true
-    private val micGain = MicGain() // audio thread only
-    val gain get() = if (autoGain) micGain.gain else 1f
+    private var lastSpeakingAt = 0L
+    private var openedWithEcho = false
+    private var micProblemReported = false
 
-    // Command state, touched by the audio thread and main thread.
-    private val lock = Any()
-    private var command: CommandSession? = null
-
-    /** Text recognised so far in the current command, or "" when not transcribing. */
-    val partialText: String get() = synchronized(lock) { command?.text.orEmpty() }
-
-    /**
-     * True once the user has made speech-like sound since the wake word. Unlike [partialText] this
-     * reacts instantly (recognition lags ~0.5 s behind), so it's what decides whether to say "Yes?".
-     */
     @Volatile var speechSinceWake = false
         private set
 
-    // Background noise level, learned while waiting for the wake word, so "speech" adapts to the room.
-    private val noiseFloor get() = micGain.noiseFloor
-    // Audio heard between the wake word and the command session starting, so no words are lost.
+    private var wakeLatched = false
+
+    @Volatile private var capturing = false
+
+    private var capturedPhrase = ""
+
     private val afterWake = ArrayList<FloatArray>()
-    private var capturing = false
-    // The last 1.5 s heard while waiting for the wake word. The keyword is only confirmed a moment
-    // after it's said, so this is replayed into the transcriber to catch words said straight after it.
     private val recent = ArrayDeque<FloatArray>()
+    private val sinceSpeaking = ArrayDeque<FloatArray>()
 
-    val canTranscribe get() = recognizer != null
+    private var command: CommandSession? = null
 
-    /** Whether the microphone is open. */
-    val isListening get() = running
-    val hasWakeWord get() = spotter != null
+    val partialText: String
+        get() = synchronized(lock) {
+            command?.text.orEmpty()
+        }
 
-    /**
-     * Keep listening while Jarvis says [spoken], so the user can interrupt by talking (or by saying
-     * "Jarvis" or "stop"). [bargeIn] runs on the main thread when they do, with stop = true if they
-     * just said "stop"; otherwise the words they said are waiting for the next [listenForCommand].
-     */
-    fun listenWhileSpeaking(spoken: String, bargeIn: (stop: Boolean) -> Unit) {
+    val canTranscribe: Boolean
+        get() = model != null
+
+    val hasWakeWord: Boolean
+        get() = model != null && wakeRecognizer != null
+
+    val isListening: Boolean
+        get() = running
+
+    private class CommandSession(
+        val recognizer: Recognizer,
+        val silenceTimeoutMs: Long,
+        val onResult: (String?) -> Unit,
+        val echo: Set<String>?,
+        val wakePhrase: String
+    ) {
+        val guard = Any()
+        val pending = ArrayList<FloatArray>()
+
+        @Volatile var text = ""
+
+        var completedText = ""
+        var partial = ""
+        var samples = 0L
+        var silenceSamples = 0L
+        var hadSpeech = false
+        var finished = false
+    }
+
+    private enum class MicExit {
+        STOPPED,
+        NO_PERMISSION,
+        FAILED,
+        BLOCKED,
+        RESTART
+    }
+
+    private fun currentWakePhrase(): String {
+        return WakePhrase.normalize(customWakePhrase)
+            .ifBlank { WakePhrase.DEFAULT }
+    }
+
+    /** Load the shared Vosk model. */
+    fun load(ready: (error: String?) -> Unit) {
+        if (released) return
+
+        Thread {
+            var error: String? = null
+
+            try {
+                if (model == null && VoskModelFiles.isInstalled(context)) {
+                    val loaded = Model(
+                        VoskModelFiles.dir(context).absolutePath
+                    )
+
+                    if (released) {
+                        loaded.close()
+                    } else {
+                        model = loaded
+                    }
+                }
+
+                val loadedModel = model
+
+                if (loadedModel != null && wakeRecognizer == null) {
+                    val phrase = currentWakePhrase()
+
+                    wakeRecognizer = VoskBridge.createWakeRecognizer(
+                        loadedModel,
+                        phrase
+                    )
+
+                    wakeRecognizerPhrase = phrase
+                }
+            } catch (e: Throwable) {
+                Log.e(TAG, "Vosk model failed to load", e)
+                error = "Offline voice recognition couldn't start."
+            }
+
+            main.post {
+                if (!released) ready(error)
+            }
+        }.start()
+    }
+
+    /** Opens the microphone. */
+    fun start() {
+        if (released || running || model == null) return
+
+        running = true
+        val gen = ++generation
+
+        thread = Thread(
+            { loop(gen) },
+            "jarvis-mic"
+        ).apply {
+            start()
+        }
+    }
+
+    /** Temporarily releases the microphone for Android's online recognizer. */
+    fun stop() {
+        running = false
+        generation++
+
+        val oldThread = thread
+
+        if (oldThread != null && oldThread !== Thread.currentThread()) {
+            runCatching { oldThread.join(1500) }
+        }
+
+        if (thread === oldThread) {
+            thread = null
+        }
+    }
+
+    fun release() {
+        released = true
+        stop()
+        cancelCommand()
+
+        runCatching { wakeRecognizer?.close() }
+        runCatching { bargeRecognizer?.close() }
+        runCatching { model?.close() }
+
+        wakeRecognizer = null
+        bargeRecognizer = null
+        model = null
+    }
+
+    /** Transcribe the next command. */
+    fun listenForCommand(
+        silenceTimeoutMs: Long = 7000,
+        onResult: (String?) -> Unit
+    ) {
+        val loadedModel = model
+
+        if (loadedModel == null) {
+            main.post { onResult(null) }
+            return
+        }
+
+        val recognizer = try {
+            VoskBridge.createSpeechRecognizer(loadedModel)
+        } catch (e: Throwable) {
+            Log.e(TAG, "Could not create command recognizer", e)
+            main.post { onResult(null) }
+            return
+        }
+
+        val session = CommandSession(
+            recognizer = recognizer,
+            silenceTimeoutMs = silenceTimeoutMs,
+            onResult = onResult,
+            echo = echoToStrip,
+            wakePhrase = capturedPhrase
+        )
+
+        var old: CommandSession? = null
+
+        synchronized(lock) {
+            old = command
+
+            session.pending.addAll(
+                afterWake.map { it.copyOf() }
+            )
+
+            command = session
+
+            afterWake.clear()
+            capturing = false
+            echoToStrip = null
+            capturedPhrase = ""
+        }
+
+        old?.let {
+            synchronized(it.guard) {
+                it.finished = true
+                runCatching { it.recognizer.close() }
+            }
+        }
+
+        start()
+    }
+
+    fun cancelCommand() {
+        val old: CommandSession?
+
+        synchronized(lock) {
+            old = command
+            command = null
+
+            capturing = false
+            afterWake.clear()
+            echoToStrip = null
+            capturedPhrase = ""
+        }
+
+        old?.let {
+            synchronized(it.guard) {
+                it.finished = true
+                runCatching { it.recognizer.close() }
+            }
+        }
+    }
+
+    /** Keep listening while Jarvis speaks so the user can interrupt. */
+    fun listenWhileSpeaking(
+        spoken: String,
+        bargeIn: (stop: Boolean) -> Unit
+    ) {
         onBargeIn = bargeIn
-        val custom = customWakePhrase
-        speakingSaysName = (custom.isNotEmpty() && " ${words(spoken).joinToString(" ")} ".contains(" ${custom.lowercase()} ")) ||
-            words(spoken).any { it.length >= 4 && editDistance(it, "jarvis") <= 1 }
+
+        val custom = currentWakePhrase()
+        val spokenWords = words(spoken)
+
+        speakingSaysName =
+            spokenWords.any {
+                it.length >= 4 && editDistance(it, "jarvis") <= 1
+            } ||
+            spokenWords.joinToString(" ").contains(
+                custom.lowercase()
+            )
+
         speakingSaysStop = soundsLikeStop(spoken)
-        speakingWords = words(spoken).toSet()
+        speakingWords = spokenWords.toSet()
+
+        lastSpeakingAt = SystemClock.elapsedRealtime()
         muted = false
     }
 
@@ -147,528 +600,670 @@ class VoiceInput(private val context: Context, private val onWake: () -> Unit) {
         onBargeIn = null
     }
 
-    /** Loads whichever models are installed. Calls [ready] on the main thread with an error message or null. */
-    fun load(ready: (error: String?) -> Unit) {
-        if (released) return
-        Thread {
-            val errors = mutableListOf<String>()
-            if (spotter == null && WakeModel.isInstalled(context)) {
-                try {
-                    val dir = WakeModel.dir(context)
-                    File(dir, "jarvis_keywords.txt").writeText(WakeModel.KEYWORDS)
-                    spotter = KeywordSpotter(
-                        config = KeywordSpotterConfig(
-                            featConfig = FeatureConfig(sampleRate = SAMPLE_RATE, featureDim = 80),
-                            modelConfig = OnlineModelConfig(
-                                transducer = OnlineTransducerModelConfig(
-                                    encoder = File(dir, WakeModel.ENCODER).absolutePath,
-                                    decoder = File(dir, WakeModel.DECODER).absolutePath,
-                                    joiner = File(dir, WakeModel.JOINER).absolutePath,
-                                ),
-                                tokens = File(dir, "tokens.txt").absolutePath,
-                                numThreads = 1,
-                            ),
-                            keywordsFile = File(dir, "jarvis_keywords.txt").absolutePath,
-                            keywordsScore = 2.0f,
-                            keywordsThreshold = 0.1f,
-                        ),
-                    )
-                } catch (e: Throwable) { // native errors included: report, never crash
-                    Log.e(TAG, "wake word model failed to load", e)
-                    errors += "The wake word couldn't start. Try downloading it again in Settings."
-                }
-            }
-            if (recognizer == null && SpeechModel.isInstalled(context)) {
-                try {
-                    val dir = SpeechModel.dir(context)
-                    recognizer = OnlineRecognizer(
-                        config = OnlineRecognizerConfig(
-                            featConfig = FeatureConfig(sampleRate = SAMPLE_RATE, featureDim = 80),
-                            modelConfig = OnlineModelConfig(
-                                transducer = OnlineTransducerModelConfig(
-                                    encoder = File(dir, "encoder.onnx").absolutePath,
-                                    decoder = File(dir, "decoder.onnx").absolutePath,
-                                    joiner = File(dir, "joiner.onnx").absolutePath,
-                                ),
-                                tokens = File(dir, "tokens.txt").absolutePath,
-                                numThreads = 2,
-                            ),
-                            enableEndpoint = true,
-                            endpointConfig = EndpointConfig(
-                                rule1 = EndpointRule(false, 2.4f, 0f),
-                                // A pause of under two seconds is part of the sentence ("open YouTube ... and search for").
-                                rule2 = EndpointRule(true, END_OF_SPEECH_MS / 1000f, 0f),
-                                rule3 = EndpointRule(false, 0f, MAX_COMMAND_MS / 1000f),
-                            ),
-                        ),
-                    )
-                } catch (e: Throwable) {
-                    Log.e(TAG, "speech model failed to load", e)
-                    errors += "Offline speech recognition couldn't start; using Google's instead."
-                }
-            }
-            if (released) {
-                // Turned off while loading: free what was just loaded and stay quiet.
-                spotter?.release(); spotter = null
-                recognizer?.release(); recognizer = null
-                return@Thread
-            }
-            main.post { if (!released) ready(errors.firstOrNull()) }
-        }.start()
-    }
-
-    /** Opens the microphone and starts listening (for the wake word, and for commands when asked). */
-    fun start() {
-        if (released || running || (spotter == null && recognizer == null)) return
-        running = true
-        val gen = ++generation
-        thread = Thread({ loop(gen) }, "jarvis-mic").apply { start() }
-    }
-
-    /** Closes the microphone (e.g. so Google's recognizer can use it). */
-    fun stop() {
-        running = false
-        generation++
-        thread?.let { if (it !== Thread.currentThread()) it.join(1500) }
-        thread = null
-    }
-
-    fun release() {
-        released = true
-        stop()
-        cancelCommand()
-        spotter?.release(); spotter = null
-        recognizer?.release(); recognizer = null
-    }
-
-    /**
-     * Transcribe what the user says next. [onResult] gets the text, or null if nothing was said
-     * within [silenceTimeoutMs]. Requires the speech model ([canTranscribe]).
-     */
-    fun listenForCommand(silenceTimeoutMs: Long = 7000, onResult: (String?) -> Unit) {
-        val asr = recognizer ?: run { onResult(null); return }
-        synchronized(lock) {
-            command?.stream?.release()
-            command = CommandSession(asr.createStream(""), silenceTimeoutMs, onResult, echoToStrip, capturedPhrase).apply {
-                pending.addAll(afterWake) // replay what was said right after the wake word
-            }
-            afterWake.clear()
-            capturing = false
-            echoToStrip = null
-            capturedPhrase = ""
-        }
-        start()
-    }
-
-    fun cancelCommand() {
-        synchronized(lock) { command?.stream?.release(); command = null; capturing = false; afterWake.clear(); echoToStrip = null; capturedPhrase = "" }
-    }
-
-    private class CommandSession(val stream: OnlineStream, val silenceTimeoutMs: Long, val onResult: (String?) -> Unit, val echo: Set<String>?, val wakePhrase: String) {
-        val pending = ArrayList<FloatArray>()
-        var text = ""
-        var samples = 0L
-        var lastChangeAt = 0L
-    }
-
-    private enum class MicExit { STOPPED, NO_PERMISSION, FAILED, BLOCKED, RESTART }
-
-    @Volatile private var micProblemReported = false
-
-    private fun alive(gen: Int) = running && !released && generation == gen
-
-    /** True while the microphone is open in "voice call" mode (echo cancellation on). */
-    @Volatile private var openedWithEcho = false
-
-    /** Last time Jarvis was speaking; echo cancellation stays on a little after, so the end of a sentence is not heard as the user. */
-    @Volatile private var lastSpeakingAt = 0L
+    private fun alive(gen: Int): Boolean =
+        running && !released && generation == gen
 
     private fun wantsEchoCancellation(): Boolean {
         if (!echoCancellation) return false
+
         val now = SystemClock.elapsedRealtime()
-        if (speakingWords != null) lastSpeakingAt = now
+
+        if (speakingWords != null) {
+            lastSpeakingAt = now
+        }
+
         return now - lastSpeakingAt < ECHO_HOLD_MS
     }
 
-    private fun isDigitalSilence(pcm: ShortArray, n: Int): Boolean {
-        for (i in 0 until n) if (pcm[i].toInt() != 0) return false
-        return true
-    }
-
-    /**
-     * Keeps the microphone open. If Android takes it away (another app, a call, a dead audio object) or silences it, the
-     * microphone is reopened with a growing pause, instead of leaving "Hey Jarvis" deaf until the service restarts.
-     */
     private fun loop(gen: Int) {
         var failures = 0
         var blocked = 0
+
         while (alive(gen)) {
             val startedAt = SystemClock.elapsedRealtime()
-            val exit = runMic(gen, detectSilence = blocked <= MAX_BLOCKED_RESTARTS)
+
+            val exit = runMic(
+                gen,
+                detectSilence = blocked <= MAX_BLOCKED_RESTARTS
+            )
+
             if (!alive(gen)) return
+
             when (exit) {
-                MicExit.NO_PERMISSION -> { running = false; return }
+                MicExit.NO_PERMISSION -> {
+                    running = false
+                    main.post {
+                        onMicProblem?.invoke("permission", failures)
+                    }
+                    return
+                }
+
                 MicExit.STOPPED -> return
-                MicExit.RESTART -> Unit // switching microphone mode on purpose: reopen at once, not a failure
-                MicExit.FAILED, MicExit.BLOCKED -> {
-                    if (SystemClock.elapsedRealtime() - startedAt > 30_000) failures = 0 // it was healthy for a while
+
+                MicExit.RESTART -> Unit
+
+                MicExit.FAILED,
+                MicExit.BLOCKED -> {
+                    if (
+                        SystemClock.elapsedRealtime() - startedAt >
+                        30000
+                    ) {
+                        failures = 0
+                    }
+
                     failures++
-                    if (exit == MicExit.BLOCKED) blocked++
-                    Log.w(TAG, "microphone restart: $exit (attempt $failures)")
+
+                    if (exit == MicExit.BLOCKED) {
+                        blocked++
+                    }
+
+                    Log.w(
+                        TAG,
+                        "Microphone restart: $exit (attempt $failures)"
+                    )
+
                     if (failures >= 2 || exit == MicExit.BLOCKED) {
                         micProblemReported = true
-                        main.post { onMicProblem?.invoke(exit.name.lowercase(), failures) }
+
+                        main.post {
+                            onMicProblem?.invoke(
+                                exit.name.lowercase(),
+                                failures
+                            )
+                        }
                     }
-                    var waited = 0L
+
                     val pause = (500L * failures).coerceAtMost(5000L)
-                    while (waited < pause && alive(gen)) { Thread.sleep(100); waited += 100 }
+                    var waited = 0L
+
+                    while (waited < pause && alive(gen)) {
+                        Thread.sleep(100)
+                        waited += 100
+                    }
                 }
             }
         }
     }
 
-    private fun runMic(gen: Int, detectSilence: Boolean): MicExit {
-        if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            Log.w(TAG, "no microphone permission")
+    private fun runMic(
+        gen: Int,
+        detectSilence: Boolean
+    ): MicExit {
+        if (
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.RECORD_AUDIO
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
             return MicExit.NO_PERMISSION
         }
+
         var record: AudioRecord? = null
-        var wakeStream: OnlineStream? = null
-        var streamPhrase = ""
         var echoCanceller: AcousticEchoCanceler? = null
+
         try {
-            val minBuf = AudioRecord.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-            // The "voice call" source switches on the phone's echo cancellation, so Jarvis's own voice
-            // is largely removed from what the microphone hears and the user can talk over it.
-            // Idle listening uses the plain recognition source: the "voice call" source runs the phone's call-quality noise
-            // suppression and gain control, which flattens quiet or distant speech and makes "Hey Jarvis" much harder to
-            // catch. The call source (with echo cancellation) is used only while Jarvis is talking, so the user can interrupt.
+            val minBuffer = AudioRecord.getMinBufferSize(
+                SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
+            )
+
+            if (minBuffer <= 0) return MicExit.FAILED
+
             val withEcho = wantsEchoCancellation()
             openedWithEcho = withEcho
-            val source = if (withEcho) MediaRecorder.AudioSource.VOICE_COMMUNICATION else MediaRecorder.AudioSource.VOICE_RECOGNITION
+
+            val source =
+                if (withEcho) MediaRecorder.AudioSource.VOICE_COMMUNICATION
+                else MediaRecorder.AudioSource.VOICE_RECOGNITION
+
             record = AudioRecord(
-                source, SAMPLE_RATE,
-                AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(minBuf, SAMPLE_RATE / 5 * 2),
+                source,
+                SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                maxOf(minBuffer, SAMPLE_RATE / 5 * 2)
             )
-            if (withEcho) echoCanceller = runCatching {
-                if (AcousticEchoCanceler.isAvailable()) AcousticEchoCanceler.create(record.audioSessionId)?.apply { enabled = true } else null
-            }.getOrNull()
-            if (record.state != AudioRecord.STATE_INITIALIZED) return MicExit.FAILED
+
+            if (withEcho) {
+                echoCanceller = runCatching {
+                    if (AcousticEchoCanceler.isAvailable()) {
+                        AcousticEchoCanceler.create(
+                            record.audioSessionId
+                        )?.apply {
+                            enabled = true
+                        }
+                    } else null
+                }.getOrNull()
+            }
+
+            if (record.state != AudioRecord.STATE_INITIALIZED) {
+                return MicExit.FAILED
+            }
+
             record.startRecording()
-            val pcm = ShortArray(SAMPLE_RATE / 10) // 100 ms
+
+            val pcm = ShortArray(SAMPLE_RATE / 10)
+
             var errorReads = 0
             var zeroReads = 0
             var reads = 0
+
             while (alive(gen)) {
-                val n = record.read(pcm, 0, pcm.size)
-                if (n < 0) {
-                    if (n == AudioRecord.ERROR_DEAD_OBJECT || ++errorReads >= MAX_READ_ERRORS) return MicExit.FAILED
+                val count = record.read(
+                    pcm,
+                    0,
+                    pcm.size
+                )
+
+                if (count < 0) {
+                    if (
+                        count == AudioRecord.ERROR_DEAD_OBJECT ||
+                        ++errorReads >= MAX_READ_ERRORS
+                    ) {
+                        return MicExit.FAILED
+                    }
+
                     Thread.sleep(20)
                     continue
                 }
-                if (n == 0) continue
+
+                if (count == 0) continue
+
                 errorReads = 0
                 reads++
-                if (reads % 10 == 0 && record.recordingState != AudioRecord.RECORDSTATE_RECORDING) return MicExit.FAILED
-                // Checked every 0.3 s so the call-mode microphone is ready within a moment of Jarvis starting to speak.
-                if (reads % 3 == 0 && wantsEchoCancellation() != openedWithEcho) return MicExit.RESTART
+
+                if (
+                    reads % 10 == 0 &&
+                    record.recordingState != AudioRecord.RECORDSTATE_RECORDING
+                ) {
+                    return MicExit.FAILED
+                }
+
+                if (
+                    reads % 3 == 0 &&
+                    wantsEchoCancellation() != openedWithEcho
+                ) {
+                    return MicExit.RESTART
+                }
+
                 if (reads == 10 && micProblemReported) {
                     micProblemReported = false
-                    main.post { onMicProblem?.invoke("ok", 0) } // a second of real audio: the microphone is back
-                }
-                if (detectSilence) {
-                    // Android hands a blocked app endless exact zeros instead of an error.
-                    if (isDigitalSilence(pcm, n)) { if (++zeroReads >= SILENT_READS) return MicExit.BLOCKED } else zeroReads = 0
-                }
-                if (muted) { level = 0f; continue }
-                val samples = FloatArray(n) { pcm[it] / 32768f }
-                // The room's noise is learnt only while waiting for the wake word, not from a command or Jarvis's own voice.
-                val waiting = speakingWords == null && synchronized(lock) { command == null && !capturing }
-                val rawLevel = if (autoGain) micGain.process(samples, learn = waiting) else rms(samples)
-                val level = rawLevel * gain
-                this.level = (level * 8).coerceAtMost(1f)
-                if (level > maxOf(MIN_SPEECH_LEVEL, noiseFloor * gain * 3)) speechSinceWake = true
 
-                val (session, backlog) = synchronized(lock) {
-                    val c = command
-                    if (c == null && capturing) {
-                        if (afterWake.size < 50) afterWake += samples // up to 5 s
-                        return@synchronized null to null
+                    main.post {
+                        onMicProblem?.invoke("ok", 0)
                     }
-                    c to c?.pending?.toList()?.also { c.pending.clear() }
                 }
-                if (session != null) {
-                    if (!backlog.isNullOrEmpty()) {
-                        backlog.forEach { feedCommand(session, it) }
-                        // Replayed audio is from the past: the "they've stopped talking" timer starts now.
-                        session.lastChangeAt = session.samples
-                    }
-                    feedCommand(session, samples)
-                    continue
-                }
-                if (capturing) continue
-                recent.addLast(samples)
-                while (recent.size > 15) recent.removeFirst()
-                if (checkBargeIn(samples)) continue
-                val kws = spotter
-                if (kws != null && wakeEnabled && !(speakingWords != null && speakingSaysName)) {
-                    val phrase = customWakePhrase
-                    if (phrase != streamPhrase) {
-                        wakeStream?.release()
-                        wakeStream = null
-                        streamPhrase = phrase
-                    }
-                    val stream = wakeStream ?: kws.createStream(
-                        if (phrase.isEmpty()) "" else WakePhrase.keyword(context, phrase)
-                    ).also { wakeStream = it }
-                    stream.acceptWaveform(samples, SAMPLE_RATE)
-                    while (kws.isReady(stream)) {
-                        kws.decode(stream)
-                        val hit = kws.getResult(stream).keyword
-                        if (hit.isNotBlank()) {
-                            kws.reset(stream)
-                            synchronized(lock) {
-                                afterWake.clear()
-                                capturedPhrase = if (hit == "CUSTOM") phrase else ""
-                                afterWake.addAll(recent) // includes "Jarvis" itself; clean() strips it from the text
-                                capturing = recognizer != null
-                            }
-                            recent.clear()
-                            speechSinceWake = false
-                            main.post { onWake() }
+
+                if (detectSilence) {
+                    var allZero = true
+
+                    for (i in 0 until count) {
+                        if (pcm[i].toInt() != 0) {
+                            allZero = false
                             break
                         }
                     }
+
+                    if (allZero) {
+                        zeroReads++
+                    } else {
+                        zeroReads = 0
+                    }
+
+                    if (zeroReads >= SILENT_READS) {
+                        return MicExit.BLOCKED
+                    }
                 }
+
+                if (muted) {
+                    level = 0f
+                    continue
+                }
+
+                val samples = FloatArray(count) {
+                    pcm[it] / 32768f
+                }
+
+                processAudio(samples)
             }
+
+        } catch (e: SecurityException) {
+            Log.e(TAG, "Microphone permission problem", e)
+            return MicExit.NO_PERMISSION
+
         } catch (e: Throwable) {
-            Log.e(TAG, "microphone loop failed", e)
-            val session = synchronized(lock) { command.also { command = null } }
-            session?.let { s -> main.post { s.onResult(null) } }
+            Log.e(TAG, "Microphone failed", e)
             return MicExit.FAILED
+
         } finally {
             runCatching { record?.stop() }
             record?.release()
             echoCanceller?.release()
-            wakeStream?.release()
-            echoStream?.release(); echoStream = null; echoFor = null
-            stopStream?.release(); stopStream = null
+
+            if (speakingWords == null) {
+                runCatching { bargeRecognizer?.close() }
+                bargeRecognizer = null
+            }
         }
+
         return MicExit.STOPPED
     }
 
-    /**
-     * While Jarvis speaks, transcribes what the microphone hears and compares it with what Jarvis is
-     * saying. Words Jarvis isn't saying mean the user is talking: their audio is kept for the
-     * command and [onBargeIn] fires. Returns true if it fired.
-     */
-    private fun checkBargeIn(samples: FloatArray): Boolean {
-        val spoken = speakingWords
-        if (spoken !== echoFor) { // a new utterance (or none): start afresh
-            echoStream?.release(); echoStream = null
-            stopStream?.release(); stopStream = null
-            sinceSpeaking.clear()
-            echoFor = spoken
+    private fun processAudio(rawSamples: FloatArray) {
+        val rawLevel = rms(rawSamples)
+
+        if (autoGain && rawLevel > 0.001f) {
+            adaptiveGain =
+                (0.07f / rawLevel).coerceIn(0.8f, 3.5f)
         }
-        if (spoken == null) return false
-        val asr = recognizer ?: return false
-        sinceSpeaking.addLast(samples)
-        while (sinceSpeaking.size > 30) sinceSpeaking.removeFirst() // 3 s
-        if (!speakingSaysStop && heardStop(samples)) {
-            synchronized(echoLog) { echoLog += "stop [keyword]" }
-            val callback = onBargeIn
-            speakingWords = null
-            onBargeIn = null
-            if (callback != null) main.post { callback(true) }
-            return true
-        }
-        val stream = echoStream ?: asr.createStream("").also { echoStream = it }
-        stream.acceptWaveform(samples, SAMPLE_RATE)
-        while (asr.isReady(stream)) asr.decode(stream)
-        val heard = asr.getResult(stream).text
-        lastEchoHeard = heard
-        if (!isBargeIn(heard, spoken)) {
-            if (asr.isEndpoint(stream)) {
-                if (heard.isNotBlank()) synchronized(echoLog) { echoLog += heard; if (echoLog.size > 20) echoLog.removeAt(0) }
-                asr.reset(stream)
+
+        val samples = if (autoGain && adaptiveGain != 1f) {
+            FloatArray(rawSamples.size) {
+                (rawSamples[it] * adaptiveGain).coerceIn(-1f, 1f)
             }
-            return false
+        } else {
+            rawSamples
         }
-        synchronized(echoLog) { echoLog += "$heard [interrupt]" }
-        val callback = onBargeIn
+
+        val volume = rms(samples)
+        level = (volume * 8f).coerceAtMost(1f)
+
+        if (volume > 0.02f) {
+            speechSinceWake = true
+        }
+
+        val session: CommandSession?
+        val backlog: List<FloatArray>
+
+        synchronized(lock) {
+            session = command
+            backlog = session?.pending?.toList().orEmpty()
+            session?.pending?.clear()
+        }
+
+        if (session != null) {
+            backlog.forEach {
+                if (isCurrentSession(session)) {
+                    feedCommand(session, it)
+                }
+            }
+
+            if (isCurrentSession(session)) {
+                feedCommand(session, samples)
+            }
+
+            return
+        }
+
+        if (capturing) {
+            synchronized(lock) {
+                if (command == null && capturing && afterWake.size < 50) {
+                    afterWake.add(samples.copyOf())
+                }
+            }
+            return
+        }
+
+        recent.addLast(samples.copyOf())
+
+        while (recent.size > 15) {
+            recent.removeFirst()
+        }
+
+        if (checkBargeIn(samples)) return
+
+        if (
+            wakeEnabled &&
+            !(speakingWords != null && speakingSaysName)
+        ) {
+            detectWake(samples)
+        }
+    }
+
+    private fun isCurrentSession(session: CommandSession): Boolean {
+        return synchronized(lock) {
+            command === session
+        }
+    }
+
+    private fun detectWake(samples: FloatArray) {
+        val loadedModel = model ?: return
+        if (wakeLatched) return
+
+        val phrase = currentWakePhrase()
+
+        if (wakeRecognizer == null || wakeRecognizerPhrase != phrase) {
+            runCatching { wakeRecognizer?.close() }
+
+            wakeRecognizer = try {
+                VoskBridge.createWakeRecognizer(
+                    loadedModel,
+                    phrase
+                )
+            } catch (e: Throwable) {
+                Log.e(TAG, "Wake recognizer creation failed", e)
+                null
+            }
+
+            wakeRecognizerPhrase = phrase
+        }
+
+        val recognizer = wakeRecognizer ?: return
+
+        try {
+            val endpoint = recognizer.acceptWaveForm(
+                samples,
+                samples.size
+            )
+
+            val json =
+                if (endpoint) recognizer.result
+                else recognizer.partialResult
+
+            val text = VoskBridge.extractText(json)
+
+            if (WakePhrase.matches(text, phrase)) {
+                recognizer.reset()
+                triggerWake(phrase)
+                return
+            }
+
+            if (endpoint) recognizer.reset()
+
+        } catch (e: Throwable) {
+            Log.e(TAG, "Wake recognition error", e)
+        }
+    }
+
+    private fun triggerWake(phrase: String) {
+        if (wakeLatched || released) return
+
+        wakeLatched = true
+        speechSinceWake = false
+        capturedPhrase = phrase
+
         synchronized(lock) {
             afterWake.clear()
-            afterWake.addAll(sinceSpeaking) // what they've said so far (with some of Jarvis's echo, stripped later)
+
+            recent.forEach {
+                afterWake.add(it.copyOf())
+            }
+
             capturing = true
-            echoToStrip = spoken
         }
-        speakingWords = null
-        onBargeIn = null
-        speechSinceWake = true
-        if (callback != null) main.post { callback(false) }
-        return true
+
+        main.post {
+            if (!released) onWake()
+        }
     }
 
-    private fun heardStop(samples: FloatArray): Boolean {
-        val kws = spotter ?: return false
-        val stream = stopStream ?: kws.createStream(WakeModel.STOP_KEYWORD).also { stopStream = it }
-        stream.acceptWaveform(samples, SAMPLE_RATE)
-        while (kws.isReady(stream)) {
-            kws.decode(stream)
-            if (kws.getResult(stream).keyword == "STOP") { kws.reset(stream); return true }
+    private fun checkBargeIn(samples: FloatArray): Boolean {
+        val spoken = speakingWords ?: run {
+            sinceSpeaking.clear()
+            return false
         }
-        return false
-    }
 
-    private fun feedCommand(session: CommandSession, samples: FloatArray) {
-        val asr = recognizer ?: return
-        session.stream.acceptWaveform(samples, SAMPLE_RATE)
-        while (asr.isReady(session.stream)) asr.decode(session.stream)
-        session.samples += samples.size
-        val text = clean(stripEcho(asr.getResult(session.stream).text, session.echo), session.wakePhrase)
-        if (text != session.text) {
-            synchronized(lock) { session.text = text }
-            session.lastChangeAt = session.samples
+        val loadedModel = model ?: return false
+
+        sinceSpeaking.addLast(samples.copyOf())
+
+        while (sinceSpeaking.size > 30) {
+            sinceSpeaking.removeFirst()
         }
-        val ms = { s: Long -> s * 1000 / SAMPLE_RATE }
-        val quietFor = ms(session.samples - session.lastChangeAt)
-        // "Open YouTube and ..." is not finished, however long the pause: the model's own end-of-speech is ignored then.
-        val continuing = endsMidSentence(text)
-        val done = when {
-            text.isEmpty() -> ms(session.samples) >= session.silenceTimeoutMs        // nobody spoke
-            ms(session.samples) >= MAX_COMMAND_MS -> true
-            !continuing && asr.isEndpoint(session.stream) -> true                    // model heard the end
-            quietFor >= silenceNeededMs(text) -> true                                // words stopped changing
-            else -> false
-        }
-        if (!done) return
-        synchronized(lock) { if (command === session) command = null }
-        session.stream.release()
-        val result = text.ifEmpty { null }
-        main.post { session.onResult(result) }
-    }
 
-    companion object {
-        private const val TAG = "VoiceInput"
-        const val SAMPLE_RATE = 16000
-        /** Quiet needed after a sentence before it is acted on. Shorter pauses happen between the steps of one request. */
-        const val END_OF_SPEECH_MS = 2000L
-        /** Quiet needed when the words so far end mid-sentence ("... and", "... then", "search for"). */
-        const val CONTINUATION_MS = 3500L
-        /** Words after which a sentence is not finished. */
-        private val CONTINUES = setOf("and", "then", "also", "plus", "but", "after", "before", "so", "to", "for", "with",
-            "the", "a", "an", "of", "in", "on", "into", "aur", "phir", "fir", "uske", "baad", "ke")
-
-        /** True when [text] stops in the middle of a sentence, so more is coming. */
-        fun endsMidSentence(text: String): Boolean = words(text).lastOrNull() in CONTINUES
-
-        /**
-         * How long the user must have been quiet before [text] is complete: longer when it ends mid-sentence. Short
-         * commands get no shortcut: the recognizer writes a trailing "and" out late, so "turn on the flashlight ... and
-         * set a timer" looked complete and was cut off when they did (measured with the real speech model).
-         */
-        fun silenceNeededMs(text: String): Long = if (endsMidSentence(text)) CONTINUATION_MS else END_OF_SPEECH_MS
-        private const val MAX_READ_ERRORS = 10
-        private const val ECHO_HOLD_MS = 1200L
-        private const val SILENT_READS = 50          // 5 s of exact zeros = the microphone is blocked
-        private const val MAX_BLOCKED_RESTARTS = 2   // after that, assume the phone really outputs digital silence
-
-        /** Words that mean "be quiet" when said over Jarvis. */
-        val STOP_WORDS = setOf("stop", "wait", "cancel", "quiet", "enough", "pause", "hold", "shush")
-
-        /** Lower-case words, letters and apostrophes only. */
-        fun words(text: String): List<String> =
-            text.lowercase().split(Regex("\\s+")).map { w -> w.filter { it.isLetter() || it == '\'' } }.filter { it.isNotEmpty() }
-
-        /**
-         * Whether a sentence Jarvis is about to say contains something the "stop" keyword could mistake
-         * for "stop" ("top", "stock", "start", "story"…). For those sentences the keyword is switched off.
-         */
-        fun soundsLikeStop(spoken: String): Boolean {
-            val ws = words(spoken)
-            return ws.withIndex().any { (i, w) ->
-                w.startsWith("st") && w.length >= 3 && w[2] in "aeiouy" ||               // stop, stock, start, story, step
-                    w.startsWith("top") ||                                                  // top
-                    (i > 0 && ws[i - 1].endsWith("s") && w.startsWith("to") && w.length <= 4) // "its top", "bus too"
+        val recognizer = bargeRecognizer ?: try {
+            VoskBridge.createSpeechRecognizer(loadedModel).also {
+                bargeRecognizer = it
             }
+        } catch (e: Throwable) {
+            Log.e(TAG, "Barge-in recognizer failed", e)
+            return false
         }
 
-        /** Whether [word] is something Jarvis said: the same word, nearly, or part of a longer one. */
-        private fun isEcho(word: String, spoken: Set<String>) = spoken.any {
-            it == word || (word.length >= 4 && editDistance(word, it) <= 1) || (word.length >= 3 && it.length > word.length && word in it)
-        }
+        try {
+            val endpoint = recognizer.acceptWaveForm(
+                samples,
+                samples.size
+            )
 
-        /** Whether [heard] is someone talking over Jarvis, rather than Jarvis hearing itself say [spoken]. */
-        fun isBargeIn(heard: String, spoken: Set<String>): Boolean {
-            val foreign = words(heard).filter { w -> !isEcho(w, spoken) }
-            if (foreign.any { it in STOP_WORDS }) return true
-            return foreign.count { it.length >= 2 } >= 3
-        }
+            val json =
+                if (endpoint) recognizer.result
+                else recognizer.partialResult
 
-        /** Drops Jarvis's own words (picked up as echo) from the start of [text]. */
-        fun stripEcho(text: String, echo: Set<String>?): String {
-            if (echo == null) return text
-            val ws = text.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
-            var i = 0
-            while (i < ws.size && words(ws[i]).firstOrNull()?.let { w -> isEcho(w, echo) } == true) i++
-            return ws.drop(i).joinToString(" ")
-        }
+            val heard = VoskBridge.extractText(json)
 
-        /** "Stop", "never mind" and the like: the user wants Jarvis to stop, not to do something. */
-        fun isStopCommand(text: String): Boolean {
-            val t = words(text).joinToString(" ")
-            return t in setOf("stop", "stop it", "stop that", "stop talking", "cancel", "cancel that", "never mind", "nevermind",
-                "shut up", "be quiet", "quiet", "enough", "that's enough", "thats enough", "okay stop", "ok stop", "wait", "hold on", "no stop")
-        }
-        private const val MIN_SPEECH_LEVEL = 0.02f
+            if (heard.isBlank()) return false
 
-        private fun rms(x: FloatArray) = MicGain.rms(x)
-        /** The longest command: long enough for several steps said in one go. */
-        const val MAX_COMMAND_MS = 30_000L
+            lastEchoHeard = heard
 
-        private val LEADING_YES = Regex("^(?i)yes[,.!?]*\\s+")
+            synchronized(echoLog) {
+                echoLog.add(heard)
 
-        /**
-         * Removes the wake word (and anything before it) from the front of a transcript, plus Jarvis's
-         * own "Yes?" prompt. The recogniser spells the wake word inconsistently ("Jarvis", "Arvis",
-         * "Page Arvis"), so any of the first three words within one letter of "jarvis" counts.
-         */
-        fun clean(raw: String, wakePhrase: String = ""): String {
-            val words = raw.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
-            var cut = 0
-            if (wakePhrase.isNotEmpty()) {
-                // The pre-roll can start partway through a long wake phrase.
-                val phrase = words(wakePhrase)
-                val heard = words.map(::letters)
-                cut = (minOf(phrase.size, heard.size) downTo 1)
-                    .firstOrNull { heard.take(it) == phrase.takeLast(it) } ?: 0
-            } else {
-                for (i in 0 until minOf(3, words.size)) {
-                    val one = letters(words[i])
-                    val two = if (i + 1 < words.size) one + letters(words[i + 1]) else ""
-                    when {
-                        one.length >= 4 && editDistance(one, "jarvis") <= 1 -> { cut = i + 1; break }
-                        two.length >= 5 && editDistance(two, "jarvis") <= 1 -> { cut = i + 2; break } // "jar vis"
+                if (echoLog.size > 20) {
+                    echoLog.removeAt(0)
+                }
+            }
+
+            val stop = !speakingSaysStop && isStopCommand(heard)
+            val interrupt = stop || isBargeIn(heard, spoken)
+
+            if (!interrupt) {
+                if (endpoint) recognizer.reset()
+                return false
+            }
+
+            val callback = onBargeIn
+
+            synchronized(lock) {
+                afterWake.clear()
+
+                if (!stop) {
+                    sinceSpeaking.forEach {
+                        afterWake.add(it.copyOf())
                     }
+
+                    capturing = true
+                    echoToStrip = spoken
+                } else {
+                    capturing = false
+                    afterWake.clear()
                 }
             }
-            val rest = words.drop(cut).joinToString(" ").trimStart(',', '.', '!', '?', ' ')
-            return LEADING_YES.replace(rest, "").trim().replaceFirstChar { it.uppercase() }
-        }
 
-        private fun letters(w: String) = w.lowercase().filter { it.isLetter() }
+            speakingWords = null
+            onBargeIn = null
+            speechSinceWake = true
 
-        fun editDistance(a: String, b: String): Int {
-            val d = IntArray(b.length + 1) { it }
-            for (i in 1..a.length) {
-                var prev = d[0]; d[0] = i
-                for (j in 1..b.length) {
-                    val tmp = d[j]
-                    d[j] = minOf(d[j] + 1, d[j - 1] + 1, prev + if (a[i - 1] == b[j - 1]) 0 else 1)
-                    prev = tmp
-                }
+            runCatching { recognizer.close() }
+            bargeRecognizer = null
+
+            callback?.let {
+                main.post { it(stop) }
             }
-            return d[b.length]
+
+            return true
+
+        } catch (e: Throwable) {
+            Log.e(TAG, "Barge-in recognition error", e)
+            return false
         }
+    }
+
+    private fun feedCommand(
+        session: CommandSession,
+        samples: FloatArray
+    ) {
+        var finished = false
+        var finalText: String? = null
+
+        synchronized(session.guard) {
+            if (session.finished) return
+
+            try {
+                val endpoint = session.recognizer.acceptWaveForm(
+                    samples,
+                    samples.size
+                )
+
+                session.samples += samples.size
+
+                val chunkText =
+                    if (endpoint) {
+                        VoskBridge.extractText(
+                            session.recognizer.result
+                        )
+                    } else {
+                        VoskBridge.extractText(
+                            session.recognizer.partialResult
+                        )
+                    }
+
+                if (endpoint) {
+                    session.completedText = joinTranscript(
+                        session.completedText,
+                        chunkText
+                    )
+                    session.partial = ""
+                } else {
+                    session.partial = chunkText
+                }
+
+                val combined = joinTranscript(
+                    session.completedText,
+                    session.partial
+                )
+
+                val stripped = stripEcho(
+                    combined,
+                    session.echo
+                )
+
+                val cleaned = clean(
+                    stripped,
+                    session.wakePhrase
+                )
+
+                if (cleaned != session.text) {
+                    session.text = cleaned
+                }
+
+                val volume = rms(samples)
+
+                if (volume > 0.02f) {
+                    session.hadSpeech = true
+                    session.silenceSamples = 0
+                } else {
+                    session.silenceSamples += samples.size
+                }
+
+                val elapsedMs =
+                    session.samples * 1000 / SAMPLE_RATE
+
+                val quietMs =
+                    session.silenceSamples * 1000 / SAMPLE_RATE
+
+                val done = when {
+                    elapsedMs >= MAX_COMMAND_MS -> true
+
+                    !session.hadSpeech &&
+                        elapsedMs >= session.silenceTimeoutMs -> true
+
+                    session.text.isNotBlank() &&
+                        quietMs >= silenceNeededMs(session.text) -> true
+
+                    session.hadSpeech &&
+                        session.text.isBlank() &&
+                        quietMs >= session.silenceTimeoutMs -> true
+
+                    else -> false
+                }
+
+                if (done) {
+                    val finalJson = runCatching {
+                        session.recognizer.finalResult
+                    }.getOrDefault("")
+
+                    val lastText = VoskBridge.extractText(finalJson)
+
+                    session.completedText = joinTranscript(
+                        session.completedText,
+                        lastText
+                    )
+
+                    finalText = clean(
+                        stripEcho(
+                            session.completedText,
+                            session.echo
+                        ),
+                        session.wakePhrase
+                    ).ifBlank { null }
+
+                    session.finished = true
+                    finished = true
+                }
+
+            } catch (e: Throwable) {
+                Log.e(TAG, "Command transcription failed", e)
+                session.finished = true
+                finished = true
+                finalText = null
+            }
+        }
+
+        if (finished) {
+            finishCommand(session, finalText)
+        }
+    }
+
+    private fun finishCommand(
+        session: CommandSession,
+        result: String?
+    ) {
+        var shouldFinish = false
+
+        synchronized(lock) {
+            if (command === session) {
+                command = null
+                capturing = false
+                afterWake.clear()
+                echoToStrip = null
+                capturedPhrase = ""
+                shouldFinish = true
+            }
+        }
+
+        if (!shouldFinish) return
+
+        runCatching {
+            session.recognizer.close()
+        }
+
+        wakeLatched = false
+        speechSinceWake = false
+
+        runCatching {
+            wakeRecognizer?.reset()
+        }
+
+        main.post {
+            session.onResult(result)
+        }
+    }
+
+    private fun joinTranscript(
+        first: String,
+        second: String
+    ): String {
+        val a = first.trim()
+        val b = second.trim()
+
+        if (a.isEmpty()) return b
+        if (b.isEmpty()) return a
+
+        if (a.equals(b, ignoreCase = true)) return a
+        if (a.endsWith(b, ignoreCase = true)) return a
+
+        return "$a $b"
     }
 }
