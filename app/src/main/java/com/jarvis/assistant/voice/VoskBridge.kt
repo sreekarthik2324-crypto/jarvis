@@ -8,173 +8,86 @@ import org.vosk.Recognizer
 import java.io.File
 import java.util.Locale
 
+/** Files belonging to the shared Indian English Vosk model. */
 object VoskModelFiles {
+
     const val URL =
         "https://alphacephei.com/vosk/models/vosk-model-small-en-in-0.4.zip"
 
     const val ARCHIVE_FOLDER = "vosk-model-small-en-in-0.4"
 
-    fun dir(context: Context) =
-        File(context.filesDir, "vosk-en-in-0.4")
-
-    fun isInstalled(context: Context): Boolean {
-        val folder = dir(context)
-        return File(folder, "am/final.mdl").isFile &&
-            File(folder, "conf/mfcc.conf").isFile &&
-            File(folder, "graph/Gr.fst").isFile &&
-                File(folder, "graph/HCLr.fst").isFile
-    }
-}
-
-internal data class OnlineResult(
-    val text: String = "",
-    val keyword: String = ""
-)
-
-internal class OnlineStream(
-    private val delegate: Recognizer,
-    private val keywordTarget: String? = null
-) {
-    private var ready = false
-    private var endpoint = false
-
-    private var finalText = ""
-    private var partialText = ""
-
-    private var latest = OnlineResult()
-
-    fun acceptWaveform(samples: FloatArray, sampleRate: Int) {
-        endpoint = delegate.acceptWaveForm(samples, samples.size)
-
-        if (endpoint) {
-            val segment = readText(delegate.getResult(), "text")
-                .ifBlank { partialText }
-
-            finalText = combine(finalText, segment)
-            partialText = ""
-        } else {
-            partialText = readText(
-                delegate.getPartialResult(),
-                "partial"
-            )
-        }
-
-        val text = combine(finalText, partialText)
-
-        val keyword = if (
-            keywordTarget != null &&
-            containsTarget(text, keywordTarget)
-        ) {
-            keywordTarget.uppercase(Locale.ROOT)
-        } else {
-            ""
-        }
-
-        latest = OnlineResult(text, keyword)
-        ready = true
-    }
-
-    fun isReady() = ready
-
-    fun decode() {
-        ready = false
-    }
-
-    fun isEndpoint() = endpoint
-
-    fun getResult() = latest
-
-    fun reset() {
-        delegate.reset()
-        ready = false
-        endpoint = false
-        finalText = ""
-        partialText = ""
-        latest = OnlineResult()
-    }
-
-    fun release() {
-        runCatching { delegate.close() }
-    }
-
-    private fun readText(json: String, key: String): String =
-        runCatching {
-            JSONObject(json).optString(key)
-        }.getOrDefault("")
-
-    private fun combine(first: String, second: String): String {
-        if (first.isBlank()) return second.trim()
-        if (second.isBlank()) return first.trim()
-
-        val a = first.trim()
-        val b = second.trim()
-
-        if (a.endsWith(b, ignoreCase = true)) return a
-
-        return "$a $b"
-    }
-
-    private fun containsTarget(text: String, target: String): Boolean {
-        return text.lowercase(Locale.ROOT)
-            .split(Regex("[^a-z]+"))
-            .any { it == target }
-    }
-}
-
-internal class OnlineRecognizer(private val model: Model) {
-
-    fun createStream(config: String = ""): OnlineStream {
-        return OnlineStream(
-            Recognizer(model, 16000f)
+    fun dir(context: Context): File {
+        return File(
+            context.filesDir,
+            "vosk-en-in-0.4"
         )
     }
 
-    fun isReady(stream: OnlineStream) = stream.isReady()
+    fun isInstalled(context: Context): Boolean {
+        val folder = dir(context)
 
-    fun decode(stream: OnlineStream) = stream.decode()
-
-    fun getResult(stream: OnlineStream) = stream.getResult()
-
-    fun isEndpoint(stream: OnlineStream) = stream.isEndpoint()
-
-    fun reset(stream: OnlineStream) = stream.reset()
-
-    fun release() = Unit
+        return File(folder, "am/final.mdl").isFile &&
+            File(folder, "conf/mfcc.conf").isFile &&
+            File(folder, "graph/Gr.fst").isFile &&
+            File(folder, "graph/HCLr.fst").isFile
+    }
 }
 
-internal class KeywordSpotter(private val model: Model) {
+/** Central place for constructing and reading Vosk recognizers. */
+internal object VoskBridge {
 
-    fun createStream(keywordSpec: String): OnlineStream {
-        val target = if (
-            keywordSpec.contains("STOP", ignoreCase = true)
-        ) {
-            "stop"
-        } else {
-            "jarvis"
-        }
+    const val SAMPLE_RATE = 16000
+
+    /** Creates a normal recognizer for unrestricted speech. */
+    fun createSpeechRecognizer(model: Model): Recognizer {
+        return Recognizer(
+            model,
+            SAMPLE_RATE.toFloat()
+        )
+    }
+
+    /**
+     * Creates a grammar-constrained recognizer for the wake phrase.
+     *
+     * If grammar creation is unavailable, it falls back to normal
+     * recognition and VoiceInput checks the resulting transcript.
+     */
+    fun createWakeRecognizer(
+        model: Model,
+        phrase: String
+    ): Recognizer {
+        val normalized = phrase.trim()
+            .lowercase(Locale.ROOT)
 
         val grammar = JSONArray()
-            .put(target)
+            .put(normalized)
             .put("[unk]")
             .toString()
 
-        val recognizer = try {
-            Recognizer(model, 16000f, grammar)
-        } catch (_: Exception) {
-            // Fallback for a model without grammar support.
-            Recognizer(model, 16000f)
+        return try {
+            Recognizer(
+                model,
+                SAMPLE_RATE.toFloat(),
+                grammar
+            )
+        } catch (_: Throwable) {
+            Recognizer(
+                model,
+                SAMPLE_RATE.toFloat()
+            )
         }
-
-        return OnlineStream(recognizer, target)
     }
 
-    fun isReady(stream: OnlineStream) = stream.isReady()
-
-    fun decode(stream: OnlineStream) = stream.decode()
-
-    fun getResult(stream: OnlineStream) = stream.getResult()
-
-    fun reset(stream: OnlineStream) = stream.reset()
-
-    fun release() = Unit
+    /** Extracts the requested text field from a Vosk JSON result. */
+    fun extractText(
+        json: String,
+        key: String = "text"
+    ): String {
+        return try {
+            JSONObject(json).optString(key, "")
+                .trim()
+        } catch (_: Throwable) {
+            ""
+        }
+    }
 }
