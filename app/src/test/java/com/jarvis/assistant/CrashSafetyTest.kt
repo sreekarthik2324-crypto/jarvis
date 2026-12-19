@@ -43,7 +43,13 @@ class CrashSafetyTest {
     }
 
     private fun fakeInstall(dir: File, names: Collection<String>) {
-        dir.mkdirs(); names.forEach { File(dir, it).writeText("not a real model") }
+        dir.mkdirs()
+
+        names.forEach { name ->
+            val file = File(dir, name)
+            file.parentFile?.mkdirs()
+            file.writeText("not a real model")
+        }
     }
 
     private fun waitFor(timeoutMs: Long = 8000, cond: () -> Boolean): Boolean {
@@ -111,6 +117,14 @@ class CrashSafetyTest {
         fakeInstall(dir, WakeModel.KEEP_FILES + listOf("encoder-epoch-12-avg-2-chunk-16-left-64.onnx", "bpe.model"))
         File(dir, "test_wavs").mkdirs(); File(dir, "test_wavs/0.wav").writeText("x")
         ModelDownloader.prune(dir, WakeModel.KEEP_FILES)
-        assertEquals(WakeModel.KEEP_FILES, dir.list()!!.toSet())
+
+        val actualFiles = dir.walkTopDown()
+            .filter { it.isFile }
+            .map {
+        it.relativeTo(dir).path.replace(File.separatorChar, '/')
+            }
+            .toSet()
+
+        assertEquals(WakeModel.KEEP_FILES, actualFiles)
     }
 }
