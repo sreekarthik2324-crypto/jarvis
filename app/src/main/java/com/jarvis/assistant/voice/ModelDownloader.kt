@@ -9,29 +9,155 @@ import org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
+import java.util.zip.ZipInputStream
 
 /** Downloads and unpacks the on-device voice models. */
 object ModelDownloader {
 
-    /** The "Hey Jarvis" keyword model: a 17 MB download, of which only ~5 MB of int8 files are kept. */
+    private const val VOSK_URL =
+        "https://alphacephei.com/vosk/models/vosk-model-small-en-in-0.4.zip"
+
+    /** Downloads the shared Vosk model for wake detection. */
     fun downloadWakeWord(context: Context, progress: (Int) -> Unit) {
-        download(context, WakeModel.URL, WakeModel.dir(context), progress, ::openTarBz2)
-        prune(WakeModel.dir(context), WakeModel.KEEP_FILES)
+        downloadVosk(context, progress)
     }
 
-    /** Offline speech recognition for commands (57 MB download). */
+    /** Downloads the shared Vosk model for command recognition. */
     fun downloadSpeech(context: Context, progress: (Int) -> Unit) {
-        download(context, SpeechModel.URL, SpeechModel.dir(context), progress, ::openTarBz2)
-        prune(SpeechModel.dir(context), SpeechModel.KEEP_FILES)
+        downloadVosk(context, progress)
     }
 
-    /** Deletes everything in [dir] except [keep] (sample audio, unused model variants). */
-    internal fun prune(dir: File, keep: Set<String>) =
-        dir.walkBottomUp().filter { it != dir && it.name !in keep }.forEach { it.delete() }
+    /** Downloads and installs the Indian English Vosk model. */
+    private fun downloadVosk(
+        context: Context,
+        progress: (Int) -> Unit
+    ) {
+        if (VoskModelFiles.isInstalled(context)) {
+            progress(100)
+            return
+        }
 
-    /** The ~100 MB Kokoro voice. */
+        val target = VoskModelFiles.dir(context)
+        val tmp = File(context.cacheDir, "vosk-model.download")
+
+        try {
+            OkHttpClient().newCall(
+                Request.Builder().url(VOSK_URL).build()
+            ).execute().use { response ->
+
+                if (!response.isSuccessful) {
+                    throw IOException("Vosk download failed: HTTP ${response.code}")
+                }
+
+                val body = response.body
+                    ?: throw IOException("Empty Vosk download")
+
+                val total = body.contentLength()
+
+                body.byteStream().use { input ->
+                    tmp.outputStream().use { output ->
+                        val buffer = ByteArray(64 * 1024)
+                        var downloaded = 0L
+                        var last = -1
+
+                        while (true) {
+                            val count = input.read(buffer)
+                            if (count < 0) break
+
+                            output.write(buffer, 0, count)
+                            downloaded += count
+
+                            val percent = if (total > 0) {
+                                (downloaded * 90 / total).toInt()
+                            } else 0
+
+                            if (percent != last) {
+                                last = percent
+                                progress(percent)
+                            }
+                        }
+                    }
+                }
+            }
+
+            unpackZip(tmp, target)
+            if (!VoskModelFiles.isInstalled(context)) {
+                throw IOException("Vosk model installation is incomplete")
+            }
+
+            progress(100)
+
+        } finally {
+            tmp.delete()
+        }
+    }
+
+    /** Safely extracts the ZIP, removing its top-level model directory. */
+    internal fun unpackZip(file: File, target: File) {
+        val staging = File(
+            target.parentFile,
+            target.name + ".new"
+        ).apply {
+            deleteRecursively()
+            mkdirs()
+        }
+
+        val root = staging.canonicalPath + File.separator
+
+        try {
+            ZipInputStream(file.inputStream().buffered()).use { zip ->
+
+                while (true) {
+                    val entry = zip.nextEntry ?: break
+
+                    val relative = entry.name.substringAfter('/', "")
+                    if (relative.isEmpty()) continue
+
+                    val outputFile = File(staging, relative)
+
+                    if (!outputFile.canonicalPath.startsWith(root)) {
+                        throw IOException("Unsafe ZIP entry: ${entry.name}")
+                    }
+
+                    if (entry.isDirectory) {
+                        outputFile.mkdirs()
+                    } else {
+                        outputFile.parentFile?.mkdirs()
+                        outputFile.outputStream().use { output ->
+                            zip.copyTo(output)
+                        }
+                    }
+
+                    zip.closeEntry()
+                }
+            }
+
+            target.deleteRecursively()
+
+            if (!staging.renameTo(target)) {
+                throw IOException("Could not install Vosk model")
+            }
+
+        } finally {
+            staging.deleteRecursively()
+        }
+    }
+
+    /** Deletes everything except the specified files. */
+    internal fun prune(dir: File, keep: Set<String>) =
+        dir.walkBottomUp()
+            .filter { it != dir && it.name !in keep }
+            .forEach { it.delete() }
+
+    /** Downloads the Kokoro voice model. Existing TAR.BZ2 support is preserved. */
     fun downloadKokoro(context: Context, progress: (Int) -> Unit) =
-        download(context, Kokoro.MODEL_URL, Kokoro.modelDir(context), progress, ::openTarBz2)
+        download(
+            context,
+            Kokoro.MODEL_URL,
+            Kokoro.modelDir(context),
+            progress,
+            ::openTarBz2
+        )
 
     private fun download(
         context: Context,
@@ -41,63 +167,108 @@ object ModelDownloader {
         open: (InputStream) -> ArchiveInputStream<*>,
     ) {
         val tmp = File(context.cacheDir, target.name + ".download")
-        OkHttpClient().newCall(Request.Builder().url(url).build()).execute().use { resp ->
-            if (!resp.isSuccessful) throw IOException("Download failed: HTTP ${resp.code}")
-            val body = resp.body ?: throw IOException("Empty download")
+
+        OkHttpClient().newCall(
+            Request.Builder().url(url).build()
+        ).execute().use { response ->
+
+            if (!response.isSuccessful) {
+                throw IOException("Download failed: HTTP ${response.code}")
+            }
+
+            val body = response.body
+                ?: throw IOException("Empty download")
+
             val total = body.contentLength()
+
             body.byteStream().use { input ->
-                tmp.outputStream().use { out ->
-                    val buf = ByteArray(64 * 1024)
-                    var done = 0L
+                tmp.outputStream().use { output ->
+                    val buffer = ByteArray(64 * 1024)
+                    var downloaded = 0L
                     var last = -1
+
                     while (true) {
-                        val n = input.read(buf)
-                        if (n < 0) break
-                        out.write(buf, 0, n)
-                        done += n
-                        // The last 10% of the bar covers unpacking.
-                        val pct = if (total > 0) (done * 90 / total).toInt() else 0
-                        if (pct != last) { last = pct; progress(pct) }
+                        val count = input.read(buffer)
+                        if (count < 0) break
+
+                        output.write(buffer, 0, count)
+                        downloaded += count
+
+                        val percent = if (total > 0) {
+                            (downloaded * 90 / total).toInt()
+                        } else 0
+
+                        if (percent != last) {
+                            last = percent
+                            progress(percent)
+                        }
                     }
                 }
             }
         }
+
         try {
             unpack(tmp, target, open)
         } finally {
             tmp.delete()
         }
+
         progress(100)
     }
 
-    /** Unpacks [file] into [target], dropping the archive's top-level folder. */
-    internal fun unpack(file: File, target: File, open: (InputStream) -> ArchiveInputStream<*>) {
-        // Unpack next to the target, then swap in, so a failed unpack never leaves a half-installed model.
-        val staging = File(target.parentFile, target.name + ".new").apply { deleteRecursively(); mkdirs() }
+    internal fun unpack(
+        file: File,
+        target: File,
+        open: (InputStream) -> ArchiveInputStream<*>
+    ) {
+        val staging = File(
+            target.parentFile,
+            target.name + ".new"
+        ).apply {
+            deleteRecursively()
+            mkdirs()
+        }
+
         val root = staging.canonicalPath + File.separator
+
         try {
             open(file.inputStream()).use { archive ->
                 while (true) {
                     val entry = archive.nextEntry ?: break
-                    // Strip the archive's top-level folder.
                     val relative = entry.name.substringAfter('/', "")
+
                     if (relative.isEmpty()) continue
-                    val file = File(staging, relative)
-                    if (!file.canonicalPath.startsWith(root)) throw IOException("Bad archive entry ${entry.name}")
-                    if (entry.isDirectory) file.mkdirs()
-                    else {
-                        file.parentFile?.mkdirs()
-                        file.outputStream().use { archive.copyTo(it) }
+
+                    val outputFile = File(staging, relative)
+
+                    if (!outputFile.canonicalPath.startsWith(root)) {
+                        throw IOException("Bad archive entry ${entry.name}")
+                    }
+
+                    if (entry.isDirectory) {
+                        outputFile.mkdirs()
+                    } else {
+                        outputFile.parentFile?.mkdirs()
+                        outputFile.outputStream().use {
+                            archive.copyTo(it)
+                        }
                     }
                 }
             }
+
             target.deleteRecursively()
-            if (!staging.renameTo(target)) throw IOException("Could not install model")
+
+            if (!staging.renameTo(target)) {
+                throw IOException("Could not install model")
+            }
+
         } finally {
             staging.deleteRecursively()
         }
     }
 
     internal fun openTarBz2(input: InputStream): ArchiveInputStream<*> =
-        TarArchiveInputStream(BZip2CompressorInputStream(input.buffered()))
+        TarArchiveInputStream(
+            BZip2CompressorInputStream(input.buffered())
+        )
 }
