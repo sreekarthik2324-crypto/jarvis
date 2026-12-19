@@ -144,10 +144,29 @@ object ModelDownloader {
     }
 
     /** Deletes everything except the specified files. */
-    internal fun prune(dir: File, keep: Set<String>) =
-        dir.walkBottomUp()
-            .filter { it != dir && it.name !in keep }
-            .forEach { it.delete() }
+    internal fun prune(dir: File, keep: Set<String>) {
+    val keepPaths = keep.map {
+        it.replace('\\', '/')
+    }.toSet()
+
+    dir.walkBottomUp().forEach { file ->
+        if (file == dir) return@forEach
+
+        val relative = file.relativeTo(dir)
+            .path
+            .replace(File.separatorChar, '/')
+
+        val shouldKeep = if (file.isDirectory) {
+            keepPaths.any { it.startsWith("$relative/") }
+        } else {
+            relative in keepPaths
+        }
+
+        if (!shouldKeep) {
+            file.delete()
+        }
+    }
+}
 
     /** Downloads the Kokoro voice model. Existing TAR.BZ2 support is preserved. */
     fun downloadKokoro(context: Context, progress: (Int) -> Unit) =
