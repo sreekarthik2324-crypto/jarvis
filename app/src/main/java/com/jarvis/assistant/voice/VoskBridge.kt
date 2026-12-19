@@ -21,7 +21,8 @@ object VoskModelFiles {
         val folder = dir(context)
         return File(folder, "am/final.mdl").isFile &&
             File(folder, "conf/mfcc.conf").isFile &&
-            File(folder, "graph/HCLG.fst").isFile
+            File(folder, "graph/Gr.fst").isFile &&
+                File(folder, "graph/HCLr.fst").isFile
     }
 }
 
